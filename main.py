@@ -2179,8 +2179,12 @@ class App:
         # ================================================================
         # Section 5 — 邮件正文
         # ================================================================
-        c5 = tk.LabelFrame(main, text="邮件正文", font=self.f_heading,
+        c5 = tk.LabelFrame(main, font=self.f_heading,
                            bg="#F0F0F0", padx=12, pady=10)
+        c5_header = tk.Label(c5, text="邮件正文", font=self.f_heading,
+                             bg="#F0F0F0", cursor="hand2")
+        c5_header.pack(anchor=tk.W, pady=(0, 6))
+        c5_header.bind("<Double-1>", self._open_body_editor)
         c5.pack(fill=tk.X, pady=(0, 8))
         self.body_text = scrolledtext.ScrolledText(
             c5, height=4, width=70,
@@ -3003,6 +3007,43 @@ class App:
         if "535" in error_msg or "authentication" in error_msg.lower():
             self._log("💡 提示: 请检查授权码是否正确。网易邮箱需在设置中生成授权码，非登录密码。")
         messagebox.showerror("发送失败", f"邮件发送失败（已自动重试3次）:\n{error_msg}")
+
+    def _open_body_editor(self, event=None):
+        """双击邮件正文 → 弹出右侧大窗口编辑邮件正文。"""
+        win = tk.Toplevel(self.root)
+        win.title("邮件正文 — 编辑")
+        # 放在主窗口右侧，同高度同大小
+        self.root.update_idletasks()
+        rx = self.root.winfo_rootx()
+        ry = self.root.winfo_rooty()
+        rw = self.root.winfo_width()
+        rh = self.root.winfo_height()
+        win.geometry(f"{rw}x{rh}+{rx + rw + 10}+{ry}")
+        win.configure(bg="#F0F0F0")
+
+        editor = scrolledtext.ScrolledText(
+            win, font=self.f_body,
+            bg="#FFFFFF", fg="#000000", relief="sunken", borderwidth=1,
+        )
+        editor.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        editor.insert("1.0", self.body_text.get("1.0", "end-1c"))
+
+        def _on_save():
+            self.body_text.delete("1.0", tk.END)
+            self.body_text.insert("1.0", editor.get("1.0", "end-1c"))
+            self._log("✓ 邮件正文已更新")
+
+        def _on_close():
+            _on_save()
+            win.destroy()
+
+        btn_frame = tk.Frame(win, bg="#F0F0F0")
+        btn_frame.pack(fill=tk.X, padx=10, pady=(0, 10))
+        ttk.Button(btn_frame, text="保存并关闭", command=_on_close).pack(side=tk.RIGHT, padx=(5, 0))
+        ttk.Button(btn_frame, text="取消", command=win.destroy).pack(side=tk.RIGHT)
+
+        win.protocol("WM_DELETE_WINDOW", _on_close)
+        win.transient(self.root)
 
     def _open_history(self):
         HistoryWindow(self.root, self.records)
