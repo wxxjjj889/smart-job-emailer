@@ -17,6 +17,9 @@ import sys
 import subprocess
 import base64
 import ctypes
+import platform
+
+_IS_WINDOWS = platform.system() == "Windows"
 
 import ai_extractor
 
@@ -130,54 +133,78 @@ def save_json(path, data):
 
 
 # ---------------------------------------------------------------------------
-# Windows DPAPI 加密 — 敏感字段存盘自动加密，只有当前Windows账号能解密
+# 跨平台加密 — Windows 用 DPAPI，macOS / Linux 用 cryptography Fernet
 # ---------------------------------------------------------------------------
-_CRYPT32 = ctypes.windll.crypt32
-_KERNEL32 = ctypes.windll.kernel32
 
-class _DATA_BLOB(ctypes.Structure):
-    _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.POINTER(ctypes.c_byte))]
+if _IS_WINDOWS:
+    # ---------- Windows DPAPI ----------
+    _CRYPT32 = ctypes.windll.crypt32
+    _KERNEL32 = ctypes.windll.kernel32
 
-_CRYPT32.CryptProtectData.argtypes = [
-    ctypes.POINTER(_DATA_BLOB), ctypes.c_wchar_p, ctypes.POINTER(_DATA_BLOB),
-    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(_DATA_BLOB),
-]
-_CRYPT32.CryptProtectData.restype = ctypes.c_bool
-_CRYPT32.CryptUnprotectData.argtypes = _CRYPT32.CryptProtectData.argtypes
-_CRYPT32.CryptUnprotectData.restype = ctypes.c_bool
-_KERNEL32.LocalFree.argtypes = [ctypes.c_void_p]
-_KERNEL32.LocalFree.restype = ctypes.c_void_p
+    class _DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.POINTER(ctypes.c_byte))]
 
+    _CRYPT32.CryptProtectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB), ctypes.c_wchar_p, ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(_DATA_BLOB),
+    ]
+    _CRYPT32.CryptProtectData.restype = ctypes.c_bool
+    _CRYPT32.CryptUnprotectData.argtypes = _CRYPT32.CryptProtectData.argtypes
+    _CRYPT32.CryptUnprotectData.restype = ctypes.c_bool
+    _KERNEL32.LocalFree.argtypes = [ctypes.c_void_p]
+    _KERNEL32.LocalFree.restype = ctypes.c_void_p
 
-def _dpapi_encrypt(data: bytes) -> bytes:
-    blob_in = _DATA_BLOB(len(data), ctypes.cast(ctypes.create_string_buffer(data), ctypes.POINTER(ctypes.c_byte)))
-    blob_out = _DATA_BLOB()
-    if not _CRYPT32.CryptProtectData(
-        ctypes.byref(blob_in), None, None, None, None, 0x1, ctypes.byref(blob_out)
-    ):
-        raise OSError("CryptProtectData failed")
-    try:
-        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
-    finally:
-        _KERNEL32.LocalFree(blob_out.pbData)
+    def _secure_encrypt(data: bytes) -> bytes:
+        blob_in = _DATA_BLOB(len(data), ctypes.cast(ctypes.create_string_buffer(data), ctypes.POINTER(ctypes.c_byte)))
+        blob_out = _DATA_BLOB()
+        if not _CRYPT32.CryptProtectData(
+            ctypes.byref(blob_in), None, None, None, None, 0x1, ctypes.byref(blob_out)
+        ):
+            raise OSError("CryptProtectData failed")
+        try:
+            return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            _KERNEL32.LocalFree(blob_out.pbData)
 
+    def _secure_decrypt(data: bytes) -> bytes:
+        blob_in = _DATA_BLOB(len(data), ctypes.cast(ctypes.create_string_buffer(data), ctypes.POINTER(ctypes.c_byte)))
+        blob_out = _DATA_BLOB()
+        if not _CRYPT32.CryptUnprotectData(
+            ctypes.byref(blob_in), None, None, None, None, 0x1, ctypes.byref(blob_out)
+        ):
+            raise OSError("CryptUnprotectData failed")
+        try:
+            return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            _KERNEL32.LocalFree(blob_out.pbData)
 
-def _dpapi_decrypt(data: bytes) -> bytes:
-    blob_in = _DATA_BLOB(len(data), ctypes.cast(ctypes.create_string_buffer(data), ctypes.POINTER(ctypes.c_byte)))
-    blob_out = _DATA_BLOB()
-    if not _CRYPT32.CryptUnprotectData(
-        ctypes.byref(blob_in), None, None, None, None, 0x1, ctypes.byref(blob_out)
-    ):
-        raise OSError("CryptUnprotectData failed")
-    try:
-        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
-    finally:
-        _KERNEL32.LocalFree(blob_out.pbData)
+else:
+    # ---------- macOS / Linux — cryptography Fernet ----------
+    from cryptography.fernet import Fernet
+
+    def _get_fernet_key() -> bytes:
+        key_dir = os.path.join(os.path.expanduser("~"), ".config", "smart-emailer")
+        key_file = os.path.join(key_dir, "fernet.key")
+        if os.path.exists(key_file):
+            with open(key_file, "rb") as f:
+                return f.read()
+        os.makedirs(key_dir, exist_ok=True)
+        key = Fernet.generate_key()
+        with open(key_file, "wb") as f:
+            f.write(key)
+        os.chmod(key_file, 0o600)
+        return key
+
+    def _secure_encrypt(data: bytes) -> bytes:
+        return Fernet(_get_fernet_key()).encrypt(data)
+
+    def _secure_decrypt(data: bytes) -> bytes:
+        return Fernet(_get_fernet_key()).decrypt(data)
 
 
 def _encrypt_value(plain: str) -> dict:
     """将明文字符串加密为 {'encrypted': True, 'value': '<base64密文>'}"""
-    encrypted = _dpapi_encrypt(plain.encode("utf-8"))
+    encrypted = _secure_encrypt(plain.encode("utf-8"))
     return {"encrypted": True, "value": base64.b64encode(encrypted).decode("ascii")}
 
 
@@ -185,8 +212,18 @@ def _decrypt_value(value):
     """解密 — 兼容明文和加密两种格式"""
     if isinstance(value, dict) and value.get("encrypted"):
         cipher = base64.b64decode(value["value"])
-        return _dpapi_decrypt(cipher).decode("utf-8")
+        return _secure_decrypt(cipher).decode("utf-8")
     return value  # 旧格式明文
+
+
+def _open_path(path):
+    """跨平台打开文件或文件夹（Windows用 os.startfile，macOS 用 open，Linux 用 xdg-open）。"""
+    if _IS_WINDOWS:
+        os.startfile(path)
+    elif sys.platform == "darwin":
+        subprocess.run(["open", path])
+    else:
+        subprocess.run(["xdg-open", path])
 
 
 # ---------------------------------------------------------------------------
@@ -991,12 +1028,14 @@ def parse_resume_info(filename):
 # ---------------------------------------------------------------------------
 # 邮件发送核心：连接SMTP服务器并发送带附件的邮件
 # ---------------------------------------------------------------------------
-def send_email(sender_email, auth_code, to_email, subject, body, attachment_path):
+def send_email(sender_email, auth_code, to_email, subject, body, attachment_path, cc_email=""):
     smtp_server, smtp_port = get_smtp_config(sender_email)
 
     msg = MIMEMultipart()
     msg["From"] = sender_email
     msg["To"] = to_email
+    if cc_email:
+        msg["Cc"] = cc_email
     msg["Subject"] = Header(subject, "utf-8")
     msg.attach(MIMEText(body, "plain", "utf-8"))
 
@@ -1006,6 +1045,11 @@ def send_email(sender_email, auth_code, to_email, subject, body, attachment_path
         part.add_header("Content-Disposition", "attachment", filename=("utf-8", "", filename))
         msg.attach(part)
 
+    # 合并收件人列表（To + Cc）
+    recipients = [to_email]
+    if cc_email:
+        recipients.append(cc_email)
+
     server = None
     try:
         if smtp_port == 465:
@@ -1014,7 +1058,7 @@ def send_email(sender_email, auth_code, to_email, subject, body, attachment_path
             server = smtplib.SMTP(smtp_server, smtp_port, timeout=30)
             server.starttls()
         server.login(sender_email, auth_code)
-        server.sendmail(sender_email, to_email, msg.as_string())
+        server.sendmail(sender_email, recipients, msg.as_string())
     finally:
         if server:
             server.quit()
@@ -1167,20 +1211,22 @@ class HistoryWindow:
 
         style = ttk.Style()
         style.configure("Progress.Treeview", rowheight=46)
-        columns = ("object", "email", "time", "resume", "progress")
+        columns = ("object", "jd", "email", "time", "resume", "progress")
         self.tree = ttk.Treeview(tree_frame, columns=columns, show="headings", selectmode="extended",
                                  style="Progress.Treeview")
         self.tree.heading("object", text="投递对象")
+        self.tree.heading("jd", text="JD原文")
         self.tree.heading("email", text="邮箱")
         self.tree.heading("time", text="投递时间")
         self.tree.heading("resume", text="所用简历 ℹ",
                           command=self._show_resume_path)
         self.tree.heading("progress", text="进度")
         self.tree.column("object", width=200, stretch=False)
+        self.tree.column("jd", width=60, stretch=False)
         self.tree.column("email", width=140, stretch=False)
         self.tree.column("time", width=130, stretch=False)
         self.tree.column("resume", width=120, stretch=False)
-        self.tree.column("progress", width=380, stretch=False)
+        self.tree.column("progress", width=360, stretch=False)
 
         tree_scroll_y = tk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self.tree.yview)
         tree_scroll_x = tk.Scrollbar(tree_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
@@ -1404,6 +1450,8 @@ class HistoryWindow:
             obj = f"{r.get('company', '')} - {r.get('position', '')}"
             email = r.get("email", "")
             resume_file = r.get("resume_file", r.get("naming_format", "") + ".pdf")
+            jd_text = r.get("jd_text", "")
+            jd_display = jd_text[:30] + "…" if len(jd_text) > 30 else jd_text
             stages = r.get("stages")
             if not stages or not isinstance(stages, dict):
                 stages = self._get_default_stages()
@@ -1412,7 +1460,7 @@ class HistoryWindow:
             # Keyword filter
             if query:
                 progress_text = self._build_progress_text(stages)
-                if query not in obj.lower() and query not in email.lower() and query not in resume_file.lower() and query not in progress_text.lower():
+                if query not in obj.lower() and query not in email.lower() and query not in resume_file.lower() and query not in progress_text.lower() and query not in jd_text.lower():
                     continue
 
             # Date filter
@@ -1440,7 +1488,7 @@ class HistoryWindow:
             progress_text = self._build_progress_text(stages)
             row_tag = self._get_row_tag(stages)
             item_id = self.tree.insert("", tk.END,
-                             values=(obj, email, r.get("time", ""), resume_file, progress_text),
+                             values=(obj, jd_display, email, r.get("time", ""), resume_file, progress_text),
                              tags=(row_tag,))
             self._item_to_idx[item_id] = idx
             visible_count += 1
@@ -1537,13 +1585,13 @@ class HistoryWindow:
         # Progress column click (only if no drag occurred)
         if not getattr(self, '_was_drag', False):
             col = self.tree.identify_column(event.x)
-            if col == "#5":
+            if col == "#6":
                 row_id = self.tree.identify_row(event.y)
                 if row_id:
-                    bbox = self.tree.bbox(row_id, "#5")
+                    bbox = self.tree.bbox(row_id, "#6")
                     if bbox:
                         bx, by, bw, bh = bbox
-                        text = self.tree.item(row_id, "values")[4]
+                        text = self.tree.item(row_id, "values")[5]
                         ft = tkfont.Font(font="TkDefaultFont")
                         text_w = ft.measure(text)
                         pad = 5
@@ -1613,19 +1661,40 @@ class HistoryWindow:
 
     def _on_double_click(self, event):
         col = self.tree.identify_column(event.x)
-        if col == "#4":  # 所用简历 column → open PDF
+        if col == "#2":  # JD原文 column → 显示完整JD
+            row_id = self.tree.identify_row(event.y)
+            if row_id:
+                idx = self._item_to_idx.get(row_id)
+                if idx is not None and 0 <= idx < len(self.records):
+                    jd_text = self.records[idx].get("jd_text", "")
+                    if jd_text:
+                        top = tk.Toplevel(self.win)
+                        top.title("JD原文")
+                        top.geometry("700x500")
+                        top.configure(bg="#F0F0F0")
+                        txt = scrolledtext.ScrolledText(
+                            top, font=("Microsoft YaHei", 10),
+                            bg="#FFFFFF", fg="#000000", relief="sunken", borderwidth=1,
+                        )
+                        txt.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
+                        txt.insert("1.0", jd_text)
+                        txt.config(state=tk.DISABLED)
+                    else:
+                        messagebox.showinfo("JD原文", "该记录未保存JD原文。")
+            return
+        if col == "#5":  # 所用简历 column → open PDF
             row_id = self.tree.identify_row(event.y)
             if row_id:
                 vals = self.tree.item(row_id, "values")
-                if vals and len(vals) > 3:
-                    filename = vals[3]
+                if vals and len(vals) > 4:
+                    filename = vals[4]
                     path = os.path.join(RESUMES_DIR, filename)
                     if os.path.exists(path):
-                        os.startfile(path)
+                        _open_path(path)
                     else:
                         if messagebox.askyesno("文件不存在",
                                                f"简历文件不存在：\n{path}\n\n是否打开简历存放文件夹？"):
-                            os.startfile(RESUMES_DIR)
+                            _open_path(RESUMES_DIR)
             return
         if col != "#1":  # 投递对象 column
             return
@@ -1639,7 +1708,7 @@ class HistoryWindow:
         x, y, w, h = bbox
 
         vals = self.tree.item(row_id, "values")
-        if not vals or len(vals) < 5:
+        if not vals or len(vals) < 6:
             return
         current_value = vals[0]
 
@@ -1662,7 +1731,7 @@ class HistoryWindow:
         row_id = self.tree.identify_row(event.y)
         if col == "#1":
             self.tree.config(cursor="xterm")
-        elif col == "#4" and (row_id or region == "heading"):
+        elif col == "#5" and (row_id or region == "heading"):
             self.tree.config(cursor="hand2")
         else:
             self.tree.config(cursor="")
@@ -1846,7 +1915,12 @@ class App:
         self.resume_path = tk.StringVar(value=self.config.get("resume_path", ""))
         self.naming_format = tk.StringVar()
         self.raw_naming_format = ""  # 未填充占位符的原始命名格式，避免 _send 二次填充
+        self.last_ai_result = None  # AI/正则提取的原始结果，用于修正对比
+        self.last_ai_filled_naming = ""  # AI填充后的命名格式，用于检测用户修改
+        self.last_ai_filled_subject = ""  # AI生成的邮件主题，用于检测用户修改
         self.to_email = tk.StringVar()
+        self.to_email.trace_add("write", lambda *_: self._check_duplicate_email())
+        self.cc_email = tk.StringVar()
         self.email_user = tk.StringVar(value=saved_user)
         self.email_domain = tk.StringVar(value=saved_domain)
         self.sender_email = tk.StringVar(value=saved_email)
@@ -2089,7 +2163,13 @@ class App:
         f3 = tk.Frame(c4, bg="#F0F0F0")
         f3.pack(fill=tk.X, pady=(0, 6))
         tk.Label(f3, text="对方邮箱", font=self.f_body, bg="#F0F0F0").pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Entry(f3, textvariable=self.to_email, width=48).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.to_entry = ttk.Entry(f3, textvariable=self.to_email, width=30)
+        self.to_entry.pack(side=tk.LEFT)
+        self.dup_warn_label = tk.Label(f3, text="重复投递", font=self.f_small,
+                                       fg="#999999", bg="#FFFFFF", bd=0,
+                                       highlightthickness=0)
+        tk.Label(f3, text="抄送", font=self.f_body, bg="#F0F0F0").pack(side=tk.LEFT, padx=(12, 8))
+        ttk.Entry(f3, textvariable=self.cc_email, width=30).pack(side=tk.LEFT)
 
         f4 = tk.Frame(c4, bg="#F0F0F0")
         f4.pack(fill=tk.X)
@@ -2097,13 +2177,28 @@ class App:
         ttk.Entry(f4, textvariable=self.naming_format, width=48).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # ================================================================
-        # Section 5 — 招聘信息
+        # Section 5 — 邮件正文
         # ================================================================
-        c5 = tk.LabelFrame(main, text="招聘信息", font=self.f_heading,
+        c5 = tk.LabelFrame(main, text="邮件正文", font=self.f_heading,
                            bg="#F0F0F0", padx=12, pady=10)
         c5.pack(fill=tk.X, pady=(0, 8))
+        self.body_text = scrolledtext.ScrolledText(
+            c5, height=4, width=70,
+            font=self.f_body,
+            bg="#FFFFFF", fg="#000000", relief="sunken", borderwidth=1,
+        )
+        self.body_text.pack(fill=tk.X)
+        default_body = "尊敬的招聘负责人，\n\n您好！\n\n请查收附件中的个人简历，期待您的回复。\n\n此致\n敬礼"
+        self.body_text.insert("1.0", default_body)
+
+        # ================================================================
+        # Section 6 — 招聘信息
+        # ================================================================
+        c6 = tk.LabelFrame(main, text="招聘信息", font=self.f_heading,
+                           bg="#F0F0F0", padx=12, pady=10)
+        c6.pack(fill=tk.X, pady=(0, 8))
         self.job_text = scrolledtext.ScrolledText(
-            c5, height=9, width=70,
+            c6, height=9, width=70,
             font=self.f_body,
             bg="#FFFFFF", fg="#000000", relief="sunken", borderwidth=1,
         )
@@ -2184,6 +2279,8 @@ class App:
         # 格式: [(占位符, 替换值), ...]
         candidates = [
             # ===== 院校（研究生优先，其次通用学校）=====
+            ("最高学历毕业院校", grad_school),
+            ("最高学历院校", grad_school),
             ("研究生院校", grad_school),
             ("研究生学校", grad_school),
             ("研究生院", grad_school),
@@ -2277,6 +2374,8 @@ class App:
             ("每周到岗", weekly),
             ("每周x天出勤", weekly),
             ("每周X天出勤", weekly),
+            ("一周实习x天", weekly),
+            ("一周实习X天", weekly),
             ("一周x天", weekly),
             ("一周X天", weekly),
             ("一周几天", weekly),
@@ -2380,6 +2479,16 @@ class App:
             ("公司", company),
         ]
 
+        # 扩展：将 personal 中已有的自定义字段加入候选（如"意向实习地""性别"等）
+        skip_keys = {"name", "phone", "school", "internship_duration", "arrival_time",
+                     "weekly_attendance", "undergrad_school", "grad_school",
+                     "undergrad_major", "grad_major", "graduation_time", "grade"}
+        for key, value in self.personal.items():
+            if key in skip_keys:
+                continue
+            if isinstance(value, str) and value.strip():
+                candidates.append((key, value.strip()))
+
         # 过滤掉占位符为空或替换值为空的候选项
         active = [(p, v) for p, v in candidates if p and v]
         # 按占位符长度降序排列
@@ -2407,6 +2516,20 @@ class App:
             self.ai_toggle_btn.config(text="▲ AI 设置")
             self._ai_section_visible.set(True)
 
+    def _check_duplicate_email(self):
+        """检查当前邮箱是否已在历史记录中，在输入框内右侧显示重复投递提示。"""
+        email = self.to_email.get().strip()
+        if not email:
+            self.dup_warn_label.place_forget()
+            return
+        for r in self.records:
+            if r.get("email", "").strip().lower() == email.lower():
+                self.dup_warn_label.place(in_=self.to_entry, relx=0.95, rely=0.5,
+                                          anchor="center")
+                self.dup_warn_label.lift()
+                return
+        self.dup_warn_label.place_forget()
+
     def _extract_ai(self):
         text = self.job_text.get("1.0", tk.END).strip()
         if not text:
@@ -2423,6 +2546,7 @@ class App:
             return
 
         self._log("⏳ AI 正在分析招聘信息...")
+        corrections = ai_extractor.load_corrections()
         try:
             info = ai_extractor.extract_info_ai(text, ai_cfg)
         except Exception as e:
@@ -2435,6 +2559,11 @@ class App:
             self._extract()
             return
 
+        self.last_ai_result = info.copy()
+        if corrections:
+            self._log(f"✓ 已加载 {len(corrections)} 条修正教训辅助AI提取")
+
+        self.cc_email.set("")  # 每次提取清空抄送，JD中通常不包含
         updates = []
         if info["email"]:
             self.to_email.set(info["email"])
@@ -2442,10 +2571,22 @@ class App:
         if info["naming_format"]:
             raw_fmt = info["naming_format"]
             self.raw_naming_format = raw_fmt
-            filled_fmt = self._fill_template(raw_fmt, info)
+            # 构建个人信息 dict（个人基础信息 + 提取的岗位/公司）
+            user_info = dict(self.personal)
+            user_info["position"] = info.get("position", "")
+            user_info["company"] = info.get("company", "")
+            # 尝试 AI 填充（带修正记录学习），失败降级到本地填充
+            try:
+                filled_fmt = ai_extractor.fill_template_ai(raw_fmt, user_info, ai_cfg, corrections, text)
+                self._log(f"✓ AI 填充: {filled_fmt}")
+            except Exception as e:
+                self._log(f"AI 填充失败 ({e})，降级到本地填充")
+                filled_fmt = self._fill_template(raw_fmt, info)
             self.naming_format.set(filled_fmt)
+            self.last_ai_filled_naming = filled_fmt
             subject = re.sub(r"\.pdf$", "", filled_fmt, flags=re.IGNORECASE).strip()
             self.email_subject.set(subject)
+            self.last_ai_filled_subject = subject
             if filled_fmt != raw_fmt:
                 updates.append(f"命名格式: {raw_fmt} → {filled_fmt}")
             else:
@@ -2528,6 +2669,8 @@ class App:
             self._log("⚠ 请先粘贴招聘信息到窗口③")
             return
         info = extract_info(text)
+        self.last_ai_result = info.copy()
+        self.cc_email.set("")  # 每次提取清空抄送，JD中通常不包含
         updates = []
         if info["email"]:
             self.to_email.set(info["email"])
@@ -2536,14 +2679,18 @@ class App:
             raw_fmt = info["naming_format"]
             self.raw_naming_format = raw_fmt  # 保存原始格式，供 _send 使用
             filled_fmt = self._fill_template(raw_fmt, info)
-            self.naming_format.set(filled_fmt)
+            # 应用历史修正补丁（用户之前手动替换过的占位符）
+            patched_fmt = ai_extractor.apply_fill_patches(filled_fmt, text)
+            self.naming_format.set(patched_fmt)
+            self.last_ai_filled_naming = patched_fmt
             # 同时填充邮件标题（去掉.pdf等文件扩展名）
-            subject = re.sub(r"\.pdf$", "", filled_fmt, flags=re.IGNORECASE).strip()
+            subject = re.sub(r"\.pdf$", "", patched_fmt, flags=re.IGNORECASE).strip()
             self.email_subject.set(subject)
-            if filled_fmt != raw_fmt:
-                updates.append(f"命名格式: {raw_fmt} → {filled_fmt}")
+            self.last_ai_filled_subject = subject
+            if patched_fmt != raw_fmt:
+                updates.append(f"命名格式: {raw_fmt} → {patched_fmt}")
             else:
-                updates.append(f"命名格式: {filled_fmt}")
+                updates.append(f"命名格式: {patched_fmt}")
         if info["company"]:
             self.company_var.set(info["company"])
             updates.append(f"公司: {info['company']}")
@@ -2569,6 +2716,7 @@ class App:
         sender = self.sender_email.get().strip()
         auth = self.auth_code.get().strip()
         to = self.to_email.get().strip()
+        cc = self.cc_email.get().strip()
         fmt = self.naming_format.get().strip()
         resume = self.resume_path.get().strip()
 
@@ -2632,19 +2780,19 @@ class App:
         company = self.company_var.get().strip() or info.get("company", "")
         position = self.position_var.get().strip() or info.get("position", "")
         subject = self.email_subject.get().strip() or "实习申请"
-        body = "尊敬的招聘负责人，\n\n您好！\n\n请查收附件中的个人简历，期待您的回复。\n\n此致\n敬礼"
+        body = self.body_text.get("1.0", tk.END).strip()
 
         self.send_btn.config(state=tk.DISABLED)
 
         # 初始化重试状态，最多自动重试3次
         self._retry_state = {
-            "sender": sender, "auth": auth, "to": to, "fmt": fmt,
+            "sender": sender, "auth": auth, "to": to, "cc": cc, "fmt": fmt,
             "subject": subject, "body": body, "target_path": target_path,
             "company": company, "position": position,
             "attempt": 0, "max_retries": 3,
         }
 
-        self._log(f"正在发送邮件到 {to} ...")
+        self._log(f"正在发送邮件到 {to}" + (f" (抄送 {cc})" if cc else "") + " ...")
         self._attempt_send()
 
     def _attempt_send(self):
@@ -2658,6 +2806,7 @@ class App:
                 send_email(
                     state["sender"], state["auth"], state["to"],
                     state["subject"], state["body"], state["target_path"],
+                    state.get("cc", ""),
                 )
                 self.root.after(0, self._on_send_success,
                     state["company"], state["position"], state["to"], state["fmt"])
@@ -2713,6 +2862,7 @@ class App:
         self._log(f"✓ 邮件发送成功!")
 
         # 保存历史
+        jd_text = self.job_text.get("1.0", tk.END).strip()
         record = {
             "company": company or "未知",
             "position": position or "未知",
@@ -2720,6 +2870,7 @@ class App:
             "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "naming_format": naming_fmt,
             "resume_file": naming_fmt + ".pdf",
+            "jd_text": jd_text,
             "stages": {
                 "已投递": "pass",
                 "简历通过": "pending",
@@ -2731,7 +2882,111 @@ class App:
         }
         self.records.insert(0, record)
         save_history(self.records)
+
+        # 保存AI提取修正记录（在后台线程中分析，不阻塞UI）
+        if jd_text and self.last_ai_result:
+            threading.Thread(
+                target=self._save_correction, args=(jd_text,), daemon=True
+            ).start()
+
         messagebox.showinfo("发送成功", f"邮件已发送至 {to_email}")
+
+    def _compute_fill_patches(self, ai_filled, user_filled):
+        """对比AI填充结果和用户修改结果，提取替换对。按分隔符切分后逐段对比。"""
+        sep = "-"
+        for s in ["-", "_", "+", " "]:
+            if s in user_filled:
+                sep = s
+                break
+        ai_parts = ai_filled.split(sep)
+        user_parts = user_filled.split(sep)
+        patches = []
+        # 逐段对比，找出不同的相邻段
+        i = 0
+        while i < min(len(ai_parts), len(user_parts)):
+            if ai_parts[i] != user_parts[i]:
+                old_seg = ai_parts[i].strip()
+                new_seg = user_parts[i].strip()
+                if old_seg and new_seg and len(old_seg) > 1:
+                    patches.append([old_seg, new_seg])
+            i += 1
+        return patches
+
+    def _save_correction(self, jd_text):
+        """对比AI原始提取与用户最终值，有差异则分析原因并保存修正记录。"""
+        ai = self.last_ai_result
+        if not ai:
+            return
+
+        # 构建用户最终结果
+        user_result = {
+            "email": self.to_email.get().strip(),
+            "naming_format": self.naming_format.get().strip(),
+            "company": self.company_var.get().strip(),
+            "position": self.position_var.get().strip(),
+        }
+
+        # 构建AI原始结果（用于分析的是原始未填充值）
+        ai_result = {
+            "email": ai.get("email", ""),
+            "naming_format": ai.get("naming_format", ""),
+            "company": ai.get("company", ""),
+            "position": ai.get("position", ""),
+        }
+
+        # 检测哪些字段被用户实质性修改
+        changed_fields = []
+        fill_patches = []
+        if user_result["email"] != ai_result["email"]:
+            changed_fields.append("email")
+        if user_result["company"] != ai_result["company"]:
+            changed_fields.append("company")
+        if user_result["position"] != ai_result["position"]:
+            changed_fields.append("position")
+        # 命名格式对比填充后的版本，同时提取替换对
+        if self.last_ai_filled_naming and user_result["naming_format"] != self.last_ai_filled_naming:
+            changed_fields.append("naming_format")
+            fill_patches = self._compute_fill_patches(
+                self.last_ai_filled_naming, user_result["naming_format"]
+            )
+        # 邮件主题对比
+        if self.last_ai_filled_subject and self.email_subject.get().strip() != self.last_ai_filled_subject:
+            if "naming_format" not in changed_fields:
+                changed_fields.append("naming_format")
+
+        if not changed_fields:
+            return
+
+        self._log("⏳ 正在分析本次修正...")
+        ai_cfg = self._get_ai_config()
+        analysis = ai_extractor.analyze_correction(jd_text, ai_result, user_result, ai_cfg)
+        insight = analysis.get("insight", "") if isinstance(analysis, dict) else str(analysis)
+
+        # 从分析中提取新发现的个人信息并自动保存
+        discovered = ai_extractor.discover_personal_info(analysis)
+        if discovered:
+            for k, v in discovered.items():
+                self.personal[k] = v
+            self.config["personal"] = self.personal
+            save_config(self.config)
+            items = "、".join(f"{k}={v}" for k, v in discovered.items())
+            self._log(f"✓ 已自动记录个人信息: {items}")
+
+        # 保存时用填充后的命名格式（用户实际看到的）
+        saved_ai = dict(ai_result)
+        saved_ai["naming_format"] = self.last_ai_filled_naming or ai_result["naming_format"]
+
+        ai_extractor.save_correction(
+            jd_text, saved_ai, user_result, insight, changed_fields, fill_patches,
+            analysis=analysis,
+            raw_template=self.raw_naming_format or "",
+        )
+        if fill_patches:
+            self._log(f"✓ 已记录修正: {fill_patches}")
+        elif insight:
+            self._log(f"✓ 已记录修正教训: {insight}")
+        else:
+            self._log(f"✓ 已记录修正（{', '.join(changed_fields)}）")
 
     def _hide_retry_button(self):
         if self._retry_after_id is not None:
@@ -2850,7 +3105,9 @@ class App:
         self.root.destroy()
 
     def _auto_build_exe(self):
-        # 仅在源码运行且代码有改动时自动更新 exe
+        # 仅在源码运行且代码有改动时自动更新 exe（仅 Windows）
+        if not _IS_WINDOWS:
+            return
         if getattr(sys, "frozen", False):
             return  # 已是 exe，无需自更新
         build_script = os.path.join(BASE_DIR, "build_share.py")
