@@ -26,10 +26,17 @@ import ai_extractor
 # ---------------------------------------------------------------------------
 # 全局路径常量
 # ---------------------------------------------------------------------------
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):
+    # PyInstaller 打包后 __file__ 指向临时解压目录，数据必须存到 exe 所在目录
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 HISTORY_FILE = os.path.join(BASE_DIR, "history.json")
 RESUMES_DIR = os.path.join(BASE_DIR, "resumes")
+
+# AI 修正记录与配置文件放在同一目录（避免受启动时工作目录影响）
+ai_extractor.CORRECTIONS_FILE = os.path.join(BASE_DIR, "corrections.json")
 
 # ---------------------------------------------------------------------------
 # 各邮箱服务商的SMTP服务器地址与端口
@@ -1873,17 +1880,17 @@ class App:
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("智能投递助手")
-        self.root.geometry("720x680")
+        self.root.geometry("720x800")
         self.root.resizable(True, True)
         self.root.configure(bg="#F0F0F0")
         self.root.option_add("*Font", "{Microsoft YaHei} 10")
 
         # ---- 字体 ----
-        self.f_title = tkfont.Font(family="Microsoft YaHei", size=16, weight="bold")
-        self.f_heading = tkfont.Font(family="Microsoft YaHei", size=14, weight="bold")
-        self.f_small = tkfont.Font(family="Microsoft YaHei", size=9)
-        self.f_body = tkfont.Font(family="Microsoft YaHei", size=10)
-        self.f_mono = tkfont.Font(family="Consolas", size=9)
+        self.f_title = tkfont.Font(family="Microsoft YaHei", size=13, weight="bold")
+        self.f_heading = tkfont.Font(family="Microsoft YaHei", size=11, weight="bold")
+        self.f_small = tkfont.Font(family="Microsoft YaHei", size=8)
+        self.f_body = tkfont.Font(family="Microsoft YaHei", size=9)
+        self.f_mono = tkfont.Font(family="Consolas", size=8)
 
         self.config = load_config()
 
@@ -1969,35 +1976,13 @@ class App:
         self._retry_after_id = None  # root.after 的 id
 
     def _build_ui(self):
-        # ---- scrollable canvas wrapper ----
-        canvas = tk.Canvas(self.root, bg="#F0F0F0", highlightthickness=0)
-        scrollbar = tk.Scrollbar(self.root, orient=tk.VERTICAL, command=canvas.yview)
-        self.scroll_frame = tk.Frame(canvas, bg="#F0F0F0")
-
-        self.scroll_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        self._canvas_window = canvas.create_window((0, 0), window=self.scroll_frame, anchor="nw")
-
-        def _on_canvas_configure(event):
-            canvas.itemconfig(self._canvas_window, width=event.width)
-        canvas.bind("<Configure>", _on_canvas_configure)
-
-        def _on_mousewheel(event):
-            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-        def _bind_mw(e): canvas.bind_all("<MouseWheel>", _on_mousewheel)
-        def _unbind_mw(e): canvas.unbind_all("<MouseWheel>")
-        canvas.bind("<Enter>", _bind_mw)
-        canvas.bind("<Leave>", _unbind_mw)
-
-        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-
-        # ====== main container ======
-        main = tk.Frame(self.scroll_frame, bg="#F0F0F0")
-        main.pack(fill=tk.BOTH, expand=True, padx=12, pady=10)
+        # ====== main container (直接嵌在 root 中，无滚动条) ======
+        main = tk.Frame(self.root, bg="#F0F0F0")
+        main.pack(fill=tk.BOTH, expand=True, padx=4, pady=2)
 
         # ---- Title ----
         title_frame = tk.Frame(main, bg="#F0F0F0")
-        title_frame.pack(fill=tk.X, pady=(0, 10))
+        title_frame.pack(fill=tk.X, pady=(0, 1))
         tk.Label(title_frame, text="智能投递助手", font=self.f_title,
                  bg="#F0F0F0").pack(side=tk.LEFT)
         tk.Button(title_frame, text="使用指南", font=self.f_small,
@@ -2009,8 +1994,8 @@ class App:
         # Section 1 — 发件配置 (LabelFrame with visible border)
         # ================================================================
         c1 = tk.LabelFrame(main, text="发件配置", font=self.f_heading,
-                           bg="#F0F0F0", padx=12, pady=10)
-        c1.pack(fill=tk.X, pady=(0, 8))
+                           bg="#F0F0F0", padx=4, pady=2)
+        c1.pack(fill=tk.X, pady=(0, 1))
 
         row1 = tk.Frame(c1, bg="#F0F0F0")
         row1.pack(fill=tk.X)
@@ -2032,7 +2017,7 @@ class App:
         elif saved_domain:
             self.email_combo.set(saved_domain)
 
-        tk.Label(row1, text="授权码", font=self.f_body, bg="#F0F0F0").grid(row=0, column=2, sticky=tk.W, padx=(20, 6))
+        tk.Label(row1, text="授权码", font=self.f_body, bg="#F0F0F0").grid(row=0, column=2, sticky=tk.W, padx=(12, 4))
         auth_frame = tk.Frame(row1, bg="#F0F0F0")
         auth_frame.grid(row=0, column=3, sticky=tk.W)
         ttk.Entry(auth_frame, textvariable=self.auth_code, width=24, show="•").pack(side=tk.LEFT)
@@ -2060,20 +2045,20 @@ class App:
         tk.Label(
             main, text="授权码和 API Key 使用 Windows 系统级加密存储，仅当前电脑账号可解密，无泄露风险",
             font=("{Microsoft YaHei}", 8), fg="#888888", bg="#F0F0F0",
-        ).pack(anchor=tk.W, pady=(2, 0))
+        ).pack(anchor=tk.W, pady=(1, 0))
 
         # ================================================================
         # Section AI — AI 智能提取设置
         # ================================================================
         self.ai_toggle_btn = tk.Button(main, text="⚙ AI 设置", font=self.f_small,
                                        command=self._toggle_ai_section)
-        self.ai_toggle_btn.pack(anchor=tk.W, pady=(0, 2))
+        self.ai_toggle_btn.pack(anchor=tk.W, pady=(0, 1))
 
         self.ai_section = tk.LabelFrame(main, text="AI 智能提取设置", font=self.f_heading,
-                                         bg="#F0F0F0", padx=12, pady=10)
+                                         bg="#F0F0F0", padx=4, pady=2)
 
         row_ai1 = tk.Frame(self.ai_section, bg="#F0F0F0")
-        row_ai1.pack(fill=tk.X, pady=(0, 6))
+        row_ai1.pack(fill=tk.X, pady=(0, 1))
         tk.Label(row_ai1, text="API地址", font=self.f_body, bg="#F0F0F0").pack(side=tk.LEFT, padx=(0, 6))
         ttk.Entry(row_ai1, textvariable=self.ai_api_base, width=36).pack(side=tk.LEFT)
         tk.Label(row_ai1, text="模型", font=self.f_body, bg="#F0F0F0").pack(side=tk.LEFT, padx=(12, 6))
@@ -2108,10 +2093,10 @@ class App:
         # Section 2 — 个人信息
         # ================================================================
         c2 = tk.LabelFrame(main, text="个人信息", font=self.f_heading,
-                           bg="#F0F0F0", padx=12, pady=10)
-        c2.pack(fill=tk.X, pady=(0, 8))
+                           bg="#F0F0F0", padx=4, pady=2)
+        c2.pack(fill=tk.X, pady=(0, 1))
         tk.Label(c2, text="用于自动填充简历命名模板（以下均为选填）",
-                 font=self.f_small, fg="#666666", bg="#F0F0F0").pack(anchor=tk.W, pady=(0, 8))
+                 font=self.f_small, fg="#666666", bg="#F0F0F0").pack(anchor=tk.W, pady=(0, 1))
 
         grid = tk.Frame(c2, bg="#F0F0F0")
         grid.pack(fill=tk.X)
@@ -2125,16 +2110,16 @@ class App:
             for c_idx, (label, var, w) in enumerate(row_fields):
                 col_offset = c_idx * 2
                 tk.Label(grid, text=label, font=self.f_body, bg="#F0F0F0").grid(
-                    row=r, column=col_offset, sticky=tk.W, padx=(0 if c_idx == 0 else 14, 4), pady=(0 if r == 0 else 8, 0))
+                    row=r, column=col_offset, sticky=tk.W, padx=(0 if c_idx == 0 else 14, 4), pady=(0 if r == 0 else 2, 0))
                 ttk.Entry(grid, textvariable=var, width=w).grid(
-                    row=r, column=col_offset + 1, sticky=tk.W, pady=(0 if r == 0 else 8, 0))
+                    row=r, column=col_offset + 1, sticky=tk.W, pady=(0 if r == 0 else 2, 0))
 
         # ================================================================
         # Section 3 — 简历文件
         # ================================================================
         c3 = tk.LabelFrame(main, text="原始简历", font=self.f_heading,
-                           bg="#F0F0F0", padx=12, pady=10)
-        c3.pack(fill=tk.X, pady=(0, 8))
+                           bg="#F0F0F0", padx=4, pady=2)
+        c3.pack(fill=tk.X, pady=(0, 1))
         resume_row = tk.Frame(c3, bg="#F0F0F0")
         resume_row.pack(fill=tk.X)
         ttk.Entry(resume_row, textvariable=self.resume_path, width=42).pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -2145,49 +2130,49 @@ class App:
         # Section 4 — 提取结果
         # ================================================================
         c4 = tk.LabelFrame(main, text="提取结果", font=self.f_heading,
-                           bg="#F0F0F0", padx=12, pady=10)
-        c4.pack(fill=tk.X, pady=(0, 8))
+                           bg="#F0F0F0", padx=4, pady=2)
+        c4.pack(fill=tk.X, pady=(0, 1))
 
         f1 = tk.Frame(c4, bg="#F0F0F0")
-        f1.pack(fill=tk.X, pady=(0, 6))
-        tk.Label(f1, text="邮件标题", font=self.f_body, bg="#F0F0F0").pack(side=tk.LEFT, padx=(0, 8))
+        f1.pack(fill=tk.X, pady=(0, 1))
+        tk.Label(f1, text="邮件标题", font=self.f_body, bg="#F0F0F0").pack(side=tk.LEFT, padx=(0, 6))
         ttk.Entry(f1, textvariable=self.email_subject, width=48).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         f2 = tk.Frame(c4, bg="#F0F0F0")
-        f2.pack(fill=tk.X, pady=(0, 6))
-        tk.Label(f2, text="公司", font=self.f_body, bg="#F0F0F0").pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Entry(f2, textvariable=self.company_var, width=18).pack(side=tk.LEFT)
-        tk.Label(f2, text="岗位", font=self.f_body, bg="#F0F0F0").pack(side=tk.LEFT, padx=(18, 8))
-        ttk.Entry(f2, textvariable=self.position_var, width=18).pack(side=tk.LEFT)
+        f2.pack(fill=tk.X, pady=(0, 1))
+        tk.Label(f2, text="公司", font=self.f_body, bg="#F0F0F0").pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Entry(f2, textvariable=self.company_var, width=16).pack(side=tk.LEFT)
+        tk.Label(f2, text="岗位", font=self.f_body, bg="#F0F0F0").pack(side=tk.LEFT, padx=(12, 6))
+        ttk.Entry(f2, textvariable=self.position_var, width=16).pack(side=tk.LEFT)
 
         f3 = tk.Frame(c4, bg="#F0F0F0")
-        f3.pack(fill=tk.X, pady=(0, 6))
-        tk.Label(f3, text="对方邮箱", font=self.f_body, bg="#F0F0F0").pack(side=tk.LEFT, padx=(0, 8))
-        self.to_entry = ttk.Entry(f3, textvariable=self.to_email, width=30)
+        f3.pack(fill=tk.X, pady=(0, 1))
+        tk.Label(f3, text="对方邮箱", font=self.f_body, bg="#F0F0F0").pack(side=tk.LEFT, padx=(0, 6))
+        self.to_entry = ttk.Entry(f3, textvariable=self.to_email, width=26)
         self.to_entry.pack(side=tk.LEFT)
         self.dup_warn_label = tk.Label(f3, text="重复投递", font=self.f_small,
                                        fg="#999999", bg="#FFFFFF", bd=0,
                                        highlightthickness=0)
-        tk.Label(f3, text="抄送", font=self.f_body, bg="#F0F0F0").pack(side=tk.LEFT, padx=(12, 8))
-        ttk.Entry(f3, textvariable=self.cc_email, width=30).pack(side=tk.LEFT)
+        tk.Label(f3, text="抄送", font=self.f_body, bg="#F0F0F0").pack(side=tk.LEFT, padx=(8, 6))
+        ttk.Entry(f3, textvariable=self.cc_email, width=26).pack(side=tk.LEFT)
 
         f4 = tk.Frame(c4, bg="#F0F0F0")
         f4.pack(fill=tk.X)
-        tk.Label(f4, text="命名格式", font=self.f_body, bg="#F0F0F0").pack(side=tk.LEFT, padx=(0, 8))
+        tk.Label(f4, text="命名格式", font=self.f_body, bg="#F0F0F0").pack(side=tk.LEFT, padx=(0, 6))
         ttk.Entry(f4, textvariable=self.naming_format, width=48).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # ================================================================
         # Section 5 — 邮件正文
         # ================================================================
         c5 = tk.LabelFrame(main, font=self.f_heading,
-                           bg="#F0F0F0", padx=12, pady=10)
+                           bg="#F0F0F0", padx=4, pady=2)
         c5_header = tk.Label(c5, text="邮件正文", font=self.f_heading,
                              bg="#F0F0F0", cursor="hand2")
-        c5_header.pack(anchor=tk.W, pady=(0, 6))
+        c5_header.pack(anchor=tk.W, pady=(0, 1))
         c5_header.bind("<Double-1>", self._open_body_editor)
-        c5.pack(fill=tk.X, pady=(0, 8))
+        c5.pack(fill=tk.X, pady=(0, 1))
         self.body_text = scrolledtext.ScrolledText(
-            c5, height=4, width=70,
+            c5, height=2, width=70,
             font=self.f_body,
             bg="#FFFFFF", fg="#000000", relief="sunken", borderwidth=1,
         )
@@ -2199,10 +2184,10 @@ class App:
         # Section 6 — 招聘信息
         # ================================================================
         c6 = tk.LabelFrame(main, text="招聘信息", font=self.f_heading,
-                           bg="#F0F0F0", padx=12, pady=10)
-        c6.pack(fill=tk.X, pady=(0, 8))
+                           bg="#F0F0F0", padx=4, pady=2)
+        c6.pack(fill=tk.X, pady=(0, 1))
         self.job_text = scrolledtext.ScrolledText(
-            c6, height=9, width=70,
+            c6, height=4, width=70,
             font=self.f_body,
             bg="#FFFFFF", fg="#000000", relief="sunken", borderwidth=1,
         )
@@ -2212,7 +2197,7 @@ class App:
         # Action buttons
         # ================================================================
         btn_frame = tk.Frame(main, bg="#F0F0F0")
-        btn_frame.pack(fill=tk.X, pady=(2, 8))
+        btn_frame.pack(fill=tk.X, pady=(1, 2))
         tk.Button(btn_frame, text="智能提取", font=self.f_body, width=10,
                   command=self._extract).pack(side=tk.LEFT, padx=(0, 6))
         tk.Button(btn_frame, text="AI提取", font=self.f_body, width=10,
@@ -2227,10 +2212,10 @@ class App:
         # Log
         # ================================================================
         log_frame = tk.LabelFrame(main, text="日志", font=self.f_heading,
-                                  bg="#F0F0F0", padx=12, pady=10)
+                                  bg="#F0F0F0", padx=4, pady=2)
         log_frame.pack(fill=tk.BOTH, expand=True)
         self.log_area = scrolledtext.ScrolledText(
-            log_frame, height=5, width=70,
+            log_frame, height=6, width=70,
             font=self.f_mono,
             bg="#FFFFFF", fg="#000000", relief="sunken", borderwidth=1,
             state=tk.DISABLED,
@@ -2813,7 +2798,8 @@ class App:
                     state.get("cc", ""),
                 )
                 self.root.after(0, self._on_send_success,
-                    state["company"], state["position"], state["to"], state["fmt"])
+                    state["company"], state["position"], state["to"], state["fmt"],
+                    state["target_path"])
             except Exception as e:
                 self.root.after(0, self._on_attempt_failed, str(e))
 
@@ -2859,7 +2845,7 @@ class App:
             self._log("⚠ 用户取消重试")
             self._on_send_error("用户取消重试")
 
-    def _on_send_success(self, company, position, to_email, naming_fmt):
+    def _on_send_success(self, company, position, to_email, naming_fmt, target_path=""):
         self._retry_state = None
         self._hide_retry_button()
         self.send_btn.config(state=tk.NORMAL)
@@ -2873,7 +2859,7 @@ class App:
             "email": to_email,
             "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "naming_format": naming_fmt,
-            "resume_file": naming_fmt + ".pdf",
+            "resume_file": os.path.basename(target_path) if target_path else (naming_fmt + ".pdf"),
             "jd_text": jd_text,
             "stages": {
                 "已投递": "pass",
