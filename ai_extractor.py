@@ -1,6 +1,7 @@
 """AI 提取模块 —— 使用 DeepSeek / OpenAI 兼容 API 从招聘 JD 中提取结构化信息。"""
 import json
 import os
+import re
 import urllib.request
 import urllib.error
 
@@ -25,15 +26,16 @@ def _build_extract_prompt(text):
 ---
 
 请提取以下字段（如果某个字段在文本中找不到，请返回空字符串 ""）：
-1. email: 简历投递邮箱地址
-2. naming_format: 简历文件命名格式要求（保留原文中的占位符如"姓名""学校""岗位"等，不要替换）
-3. company: 公司名称（去除"招聘""急招""校招"等前缀）
-4. position: 招聘岗位名称
+1. email: 简历投递邮箱地址（收件人，不含抄送邮箱）
+2. cc: 抄送邮箱地址。只有文本明确写了"抄送/CC/副本"的邮箱才算，多个用英文逗号分隔；没有则返回空字符串 ""，不要猜测
+3. naming_format: 简历文件命名格式要求（保留原文中的占位符如"姓名""学校""岗位"等，不要替换）
+4. company: 公司名称（去除"招聘""急招""校招"等前缀）
+5. position: 招聘岗位名称
 
 返回格式要求：
 - 必须只返回一个合法的 JSON 对象，不要包含任何其他文字
-- JSON 的键名必须是 email, naming_format, company, position
-- 示例返回：{{"email": "hr@example.com", "naming_format": "姓名-学校-岗位", "company": "字节跳动", "position": "算法实习生"}}"""
+- JSON 的键名必须是 email, cc, naming_format, company, position
+- 示例返回：{{"email": "hr@example.com", "cc": "boss@example.com", "naming_format": "姓名-学校-岗位", "company": "字节跳动", "position": "算法实习生"}}"""
 
 
 def _build_fill_prompt(fmt, user_info, corrections=None, jd_text=""):
@@ -70,6 +72,8 @@ def _build_fill_prompt(fmt, user_info, corrections=None, jd_text=""):
         "- \"意向实习地\"/\"城市\"/\"地点\" → 使用\"意向实习地\"字段",
         "- \"手机号\"/\"电话\"/\"联系方式\" → 使用\"手机号\"字段",
         "- \"岗位\"/\"应聘岗位\"/\"实习岗位\" → 使用\"岗位\"字段",
+        "- 英文占位符按语义对应：Name→姓名，University/School/College→院校，Major→专业，GraduationTime/Graduation Time/Graduation Year→毕业时间，Earliest Available Time/Available Time/Start Date→到岗时间，Weekly Availability/Days per Week→每周出勤，Internship Duration/Duration→实习时长，Phone/Contact→手机号，Email→邮箱，Company→公司，Position→岗位",
+        "- 模板中的固定文字（如【智慧零售】、Cold Call实习生、来自xxx公众号等）不是占位符，必须原样保留，不要翻译或改动",
         "- 模板中的 / 表示需要在多个选项中选择一个，请根据用户信息选最合适的",
         "",
         "返回格式要求：",
@@ -113,8 +117,12 @@ def _build_fill_prompt(fmt, user_info, corrections=None, jd_text=""):
     return "\n".join(base_parts)
 
 
-def _call_api(messages, config, response_format=None):
-    """调用 OpenAI 兼容 Chat Completions API，返回响应文本。"""
+def _call_api(messages, config, response_format=None,
+              max_tokens=1024, timeout=TIMEOUT_SECONDS):
+    """调用 OpenAI 兼容 Chat Completions API，返回响应文本。
+
+    max_tokens / timeout 可覆盖：批量解析整表时输出较长，需要更大的上限。
+    """
     api_base = (config.get("api_base") or DEFAULT_API_BASE).rstrip("/")
     api_key = config.get("api_key", "")
     model = config.get("model") or DEFAULT_MODEL
@@ -124,7 +132,7 @@ def _call_api(messages, config, response_format=None):
         "model": model,
         "messages": messages,
         "temperature": 0.1,
-        "max_tokens": 1024,
+        "max_tokens": max_tokens,
     }
     if response_format:
         body["response_format"] = response_format
@@ -140,7 +148,7 @@ def _call_api(messages, config, response_format=None):
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             result = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"API 请求失败 (HTTP {e.code}): {e.reason}")
@@ -346,7 +354,7 @@ def discover_personal_info(analysis):
 def extract_info_ai(text, config):
     """使用 AI 从招聘文本中提取信息。返回 dict 同 extract_info() 格式。"""
     if not text.strip():
-        return {"email": "", "naming_format": "", "company": "", "position": ""}
+        return {"email": "", "cc": "", "naming_format": "", "company": "", "position": ""}
 
     if not config.get("api_key"):
         raise RuntimeError("API Key 未配置，请在 AI 设置中填写")
@@ -371,8 +379,19 @@ def extract_info_ai(text, config):
     except json.JSONDecodeError:
         raise RuntimeError(f"AI 返回格式异常，无法解析为 JSON: {raw[:200]}")
 
+    email_addr = str(result.get("email", "")).strip()
+    cc_raw = result.get("cc", "")
+    if isinstance(cc_raw, list):
+        cc_raw = ", ".join(str(x) for x in cc_raw)
+    # 只保留合法邮箱并去重、排除与收件人重复的地址
+    cc_emails = []
+    for addr in re.findall(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}", str(cc_raw)):
+        if addr.lower() != email_addr.lower() and addr.lower() not in (a.lower() for a in cc_emails):
+            cc_emails.append(addr)
+
     return {
-        "email": str(result.get("email", "")).strip(),
+        "email": email_addr,
+        "cc": ", ".join(cc_emails),
         "naming_format": str(result.get("naming_format", "")).strip(),
         "company": str(result.get("company", "")).strip(),
         "position": str(result.get("position", "")).strip(),

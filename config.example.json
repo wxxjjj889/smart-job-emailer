@@ -14,7 +14,25 @@
     "undergrad_major": "",
     "grad_major": "",
     "graduation_time": "2028毕业",
-    "grade": "研0"
+    "grade": "研0",
+    "current_location": ""
   },
-  "tutorial_shown": false
+  "tutorial_shown": false,
+  "batch": {
+    "interval_min": 30,
+    "interval_max": 60,
+    "batch_size": 30,
+    "cooldown_minutes": 20,
+    "daily_cap": 80,
+    "quiet_hours": {
+      "enabled": false,
+      "start": 22,
+      "end": 8
+    },
+    "scan_dir": "",
+    "processed_files": {},
+    "subject_template": "",
+    "body": "尊敬的招聘负责人，\n\n您好！\n\n请查收附件中的个人简历，期待您的回复。\n\n此致\n敬礼",
+    "geometry": ""
+  }
 }

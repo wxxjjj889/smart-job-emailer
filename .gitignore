@@ -7,6 +7,11 @@ history.json
 # 个人简历文件
 resumes/
 
+# 批量投递运行时数据
+jobs.json
+batch_state.json
+ai_filter_cache.json
+
 # Python 缓存
 __pycache__/
 *.pyc

@@ -35,7 +35,11 @@ for item in os.listdir(SHARE):
     else:
         os.remove(item_path)
 
-INCLUDE = ["main.py", "test_main.py", "test_gui.py", "test_smtp.py"]
+INCLUDE = [
+    "main.py", "ai_extractor.py", "excel_parser.py", "job_pool.py",
+    "batch_sender.py", "batch_window.py", "job_classifier.py",
+    "test_main.py", "test_gui.py", "test_smtp.py", "test_batch.py",
+]
 for name in INCLUDE:
     src = os.path.join(BASE, name)
     if os.path.exists(src):
@@ -56,6 +60,15 @@ import subprocess
 result = subprocess.run([
     sys.executable, "-m", "PyInstaller",
     "--onefile", "--windowed", "--name", "智能投递助手", "--clean",
+    "--hidden-import", "ai_extractor",
+    "--hidden-import", "excel_parser",
+    "--hidden-import", "job_pool",
+    "--hidden-import", "batch_sender",
+    "--hidden-import", "batch_window",
+    "--hidden-import", "job_classifier",
+    "--hidden-import", "openpyxl",
+    "--hidden-import", "et_xmlfile",
+    "--hidden-import", "xlrd",
     "--distpath", os.path.join(SHARE, "output"),
     "--workpath", os.path.join(SHARE, "build_temp"),
     os.path.join(SHARE, "main.py"),

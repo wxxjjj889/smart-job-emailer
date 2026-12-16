@@ -681,14 +681,59 @@ def extract_company(text):
 # 智能信息提取：从招聘文本中解析邮箱、命名格式、公司、岗位
 # 支持多种招聘信息格式
 # ---------------------------------------------------------------------------
-def extract_info(text):
-    result = {"email": "", "naming_format": "", "email_subject": "", "company": "", "position": ""}
+# 抄送上下文识别：抄送/CC/副本 后同一句内的邮箱都算抄送
+_CC_MARKER_RE = re.compile(r"(?i)(?:抄送|副本|\bcc\b)")
+_CC_AFTER_RE = re.compile(r"(?i)^\s*[（(【\[]\s*(?:抄送|副本|\bcc\b)")
+_CC_RANGE_END_RE = re.compile(r"[。\n;；]|(?:投递|发送至|发至|投至|收件|简历邮箱)")
 
-    # 提取邮箱
+
+def _classify_emails(text, matches):
+    """把招聘文本中的邮箱拆成（收件人, [抄送人...]）。
+
+    支持“抄送：a@b.com”“CC: a@b.com”“a@b.com（抄送）”等写法；
+    抄送关键词后同一句内、用顿号/逗号/空格分隔的多个邮箱都算抄送。
+    """
+    cc_ranges = []
+    for m in _CC_MARKER_RE.finditer(text):
+        start = m.end()
+        tail = text[start:start + 300]
+        end_m = _CC_RANGE_END_RE.search(tail)
+        cc_ranges.append((start, start + (end_m.start() if end_m else len(tail))))
+
+    def _is_cc(pos):
+        return any(start <= pos < end for start, end in cc_ranges)
+
+    to_email = ""
+    cc_emails = []
+    seen = set()
+    for m in matches:
+        addr = m.group(0)
+        marked_cc = _is_cc(m.start()) or bool(_CC_AFTER_RE.match(text[m.end():m.end() + 8]))
+        if marked_cc:
+            if addr.lower() not in seen:
+                seen.add(addr.lower())
+                cc_emails.append(addr)
+        elif not to_email:
+            to_email = addr
+    if not to_email and cc_emails:
+        to_email = cc_emails.pop(0)
+    if not to_email and matches:
+        to_email = matches[0].group(0)
+    cc_emails = [a for a in cc_emails if a.lower() != to_email.lower()]
+    return to_email, cc_emails
+
+
+def extract_info(text):
+    result = {"email": "", "cc": "", "naming_format": "", "email_subject": "", "company": "", "position": ""}
+
+    # 提取邮箱（区分投递邮箱和抄送邮箱）
     email_pattern = r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}"
-    emails = re.findall(email_pattern, text)
-    if emails:
-        result["email"] = emails[0]
+    email_matches = list(re.finditer(email_pattern, text))
+    if email_matches:
+        to_email, cc_emails = _classify_emails(text, email_matches)
+        # 招聘信息里标注“抄送”的邮箱也作为直接收件人，确保它们都能收到邮件
+        result["email"] = ", ".join([to_email] + cc_emails)
+        result["cc"] = ""
 
     # 提取命名格式 —— 多策略语义理解
     #
@@ -1035,14 +1080,35 @@ def parse_resume_info(filename):
 # ---------------------------------------------------------------------------
 # 邮件发送核心：连接SMTP服务器并发送带附件的邮件
 # ---------------------------------------------------------------------------
+def _split_address_list(value):
+    """拆分逗号/分号/空白分隔的收件人，单地址原样返回。"""
+    if not value:
+        return []
+    return [part for part in re.split(r"[,;，；\s]+", str(value)) if part]
+
+
+def _merge_address_lists(email, cc):
+    """把抄送地址并入收件人列表（去重、保持先后顺序）。"""
+    merged = []
+    for addr in _split_address_list(email) + _split_address_list(cc):
+        if addr.lower() not in (a.lower() for a in merged):
+            merged.append(addr)
+    return ", ".join(merged)
+
+
 def send_email(sender_email, auth_code, to_email, subject, body, attachment_path, cc_email=""):
     smtp_server, smtp_port = get_smtp_config(sender_email)
 
+    to_list = _split_address_list(to_email)
+    if not to_list:
+        raise ValueError("收件人邮箱不能为空")
+    cc_list = _split_address_list(cc_email)
+
     msg = MIMEMultipart()
     msg["From"] = sender_email
-    msg["To"] = to_email
-    if cc_email:
-        msg["Cc"] = cc_email
+    msg["To"] = ", ".join(to_list)
+    if cc_list:
+        msg["Cc"] = ", ".join(cc_list)
     msg["Subject"] = Header(subject, "utf-8")
     msg.attach(MIMEText(body, "plain", "utf-8"))
 
@@ -1052,10 +1118,13 @@ def send_email(sender_email, auth_code, to_email, subject, body, attachment_path
         part.add_header("Content-Disposition", "attachment", filename=("utf-8", "", filename))
         msg.attach(part)
 
-    # 合并收件人列表（To + Cc）
-    recipients = [to_email]
-    if cc_email:
-        recipients.append(cc_email)
+    # 合并收件人列表（To + Cc）。单收件人保持原来的字符串传参，兼容旧调用
+    if cc_list:
+        recipients = list(to_list) + cc_list
+    elif len(to_list) == 1:
+        recipients = to_list[0]
+    else:
+        recipients = list(to_list)
 
     server = None
     try:
@@ -1908,6 +1977,7 @@ class App:
         self.personal.setdefault("grad_major", "")
         self.personal.setdefault("graduation_time", "")
         self.personal.setdefault("grade", "")
+        self.personal.setdefault("current_location", "")
 
         self.records = load_history()
 
@@ -1947,6 +2017,8 @@ class App:
         self.grad_major = tk.StringVar(value=self.personal.get("grad_major", ""))
         self.graduation_time = tk.StringVar(value=self.personal.get("graduation_time", ""))
         self.user_grade = tk.StringVar(value=self.personal.get("grade", ""))
+        self.user_current_location = tk.StringVar(
+            value=self.personal.get("current_location", ""))
 
         # AI 配置
         self.ai_config = self.config.get("ai", {})
@@ -1974,6 +2046,7 @@ class App:
         # 重试状态
         self._retry_state = None   # 当前重试参数
         self._retry_after_id = None  # root.after 的 id
+        self._batch_window = None  # 批量投递窗口（懒加载）
 
     def _build_ui(self):
         # ====== main container (直接嵌在 root 中，无滚动条) ======
@@ -1989,6 +2062,8 @@ class App:
                   command=self._show_tutorial).pack(side=tk.LEFT, padx=(8, 0))
         tk.Button(title_frame, text="历史记录", font=self.f_small,
                   command=self._open_history).pack(side=tk.RIGHT)
+        tk.Button(title_frame, text="批量投递", font=self.f_small,
+                  command=self._open_batch).pack(side=tk.RIGHT, padx=(0, 4))
 
         # ================================================================
         # Section 1 — 发件配置 (LabelFrame with visible border)
@@ -2104,13 +2179,13 @@ class App:
             [("姓名", self.user_name, 12), ("手机号", self.user_phone, 14), ("学校", self.user_school, 12)],
             [("本科院校", self.undergrad_school, 12), ("本科专业", self.undergrad_major, 14), ("研究生院校", self.grad_school, 12)],
             [("研究生专业", self.grad_major, 12), ("实习时长", self.internship_duration, 14), ("到岗时间", self.arrival_time, 12)],
-            [("每周出勤", self.weekly_attendance, 12), ("毕业时间", self.graduation_time, 12), ("年级", self.user_grade, 12)],
+            [("每周出勤", self.weekly_attendance, 9), ("毕业时间", self.graduation_time, 9), ("年级", self.user_grade, 9), ("当前所在地", self.user_current_location, 9)],
         ]
         for r, row_fields in enumerate(fields):
             for c_idx, (label, var, w) in enumerate(row_fields):
                 col_offset = c_idx * 2
                 tk.Label(grid, text=label, font=self.f_body, bg="#F0F0F0").grid(
-                    row=r, column=col_offset, sticky=tk.W, padx=(0 if c_idx == 0 else 14, 4), pady=(0 if r == 0 else 2, 0))
+                    row=r, column=col_offset, sticky=tk.W, padx=(0 if c_idx == 0 else 8, 4), pady=(0 if r == 0 else 2, 0))
                 ttk.Entry(grid, textvariable=var, width=w).grid(
                     row=r, column=col_offset + 1, sticky=tk.W, pady=(0 if r == 0 else 2, 0))
 
@@ -2261,6 +2336,8 @@ class App:
         phone = self.user_phone.get().strip()
         email = self.sender_email.get().strip()
         grade = self.user_grade.get().strip()
+        location_var = getattr(self, "user_current_location", None)
+        location = location_var.get().strip() if location_var else ""
         position = info.get("position", "")
         company = info.get("company", "")
 
@@ -2443,6 +2520,13 @@ class App:
             ("年级", grade),
             ("届", grade),
             ("级", grade),
+            # ===== 当前所在地 =====
+            ("当前所在城市", location),
+            ("当前所在地", location),
+            ("现居城市", location),
+            ("现居地", location),
+            ("所在城市", location),
+            ("所在地", location),
             # ===== 联系方式 / 电话 =====
             ("联系电话", phone),
             ("手机号码", phone),
@@ -2471,7 +2555,8 @@ class App:
         # 扩展：将 personal 中已有的自定义字段加入候选（如"意向实习地""性别"等）
         skip_keys = {"name", "phone", "school", "internship_duration", "arrival_time",
                      "weekly_attendance", "undergrad_school", "grad_school",
-                     "undergrad_major", "grad_major", "graduation_time", "grade"}
+                     "undergrad_major", "grad_major", "graduation_time", "grade",
+                     "current_location", "当前所在地", "现居地", "所在城市", "所在地"}
         for key, value in self.personal.items():
             if key in skip_keys:
                 continue
@@ -2511,8 +2596,10 @@ class App:
         if not email:
             self.dup_warn_label.place_forget()
             return
+        current = {a.lower() for a in _split_address_list(email)}
         for r in self.records:
-            if r.get("email", "").strip().lower() == email.lower():
+            sent = {a.lower() for a in _split_address_list(r.get("email", ""))}
+            if sent & current:
                 self.dup_warn_label.place(in_=self.to_entry, relx=0.95, rely=0.5,
                                           anchor="center")
                 self.dup_warn_label.lift()
@@ -2548,20 +2635,33 @@ class App:
             self._extract()
             return
 
+        # 招聘信息里标注“抄送”的邮箱也作为直接收件人，确保它们都能收到邮件
+        info = dict(info)
+        if info.get("cc"):
+            info["email"] = _merge_address_lists(info.get("email", ""), info["cc"])
+            info["cc"] = ""
+
         self.last_ai_result = info.copy()
         if corrections:
             self._log(f"✓ 已加载 {len(corrections)} 条修正教训辅助AI提取")
 
-        self.cc_email.set("")  # 每次提取清空抄送，JD中通常不包含
+        self.cc_email.set(info.get("cc", ""))  # 自动识别 JD 中的抄送邮箱
         updates = []
         if info["email"]:
             self.to_email.set(info["email"])
             updates.append(f"邮箱: {info['email']}")
+        if info.get("cc"):
+            updates.append(f"抄送: {info['cc']}")
         if info["naming_format"]:
             raw_fmt = info["naming_format"]
             self.raw_naming_format = raw_fmt
             # 构建个人信息 dict（个人基础信息 + 提取的岗位/公司）
             user_info = dict(self.personal)
+            location_var = getattr(self, "user_current_location", None)
+            location = location_var.get().strip() if location_var else ""
+            if location:
+                user_info["current_location"] = location
+                user_info["当前所在地"] = location
             user_info["position"] = info.get("position", "")
             user_info["company"] = info.get("company", "")
             # 尝试 AI 填充（带修正记录学习），失败降级到本地填充
@@ -2659,11 +2759,13 @@ class App:
             return
         info = extract_info(text)
         self.last_ai_result = info.copy()
-        self.cc_email.set("")  # 每次提取清空抄送，JD中通常不包含
+        self.cc_email.set(info.get("cc", ""))  # 自动识别 JD 中的抄送邮箱
         updates = []
         if info["email"]:
             self.to_email.set(info["email"])
             updates.append(f"邮箱: {info['email']}")
+        if info.get("cc"):
+            updates.append(f"抄送: {info['cc']}")
         if info["naming_format"]:
             raw_fmt = info["naming_format"]
             self.raw_naming_format = raw_fmt  # 保存原始格式，供 _send 使用
@@ -3034,6 +3136,25 @@ class App:
     def _open_history(self):
         HistoryWindow(self.root, self.records)
 
+    def _open_batch(self):
+        """打开批量投递窗口（懒加载，避免启动时导入 openpyxl）。"""
+        existing = self._batch_window
+        if existing is not None:
+            try:
+                existing.win.deiconify()
+                existing.win.lift()
+                existing.win.focus_force()
+                return
+            except tk.TclError:
+                self._batch_window = None
+        try:
+            import batch_window
+            self._batch_window = batch_window.BatchWindow(
+                self, send_email, save_history, save_config)
+        except Exception as e:
+            self._batch_window = None
+            messagebox.showerror("批量投递", f"无法打开批量投递窗口：{e}")
+
     def _show_tutorial(self):
         win = tk.Toplevel(self.root)
         win.title("使用指南")
@@ -3104,6 +3225,14 @@ class App:
                   command=win.destroy).pack(pady=(6, 0))
 
     def _on_close(self):
+        # 批量投递窗口可能正在发送，先让它确认并保存进度
+        batch = self._batch_window
+        if batch is not None:
+            try:
+                if not batch.on_app_close():
+                    return
+            except tk.TclError:
+                self._batch_window = None
         # 窗口关闭前保存所有配置信息
         self._update_sender_email()
         self.config["email"] = self.sender_email.get().strip()
@@ -3123,6 +3252,7 @@ class App:
             "grad_major": self.grad_major.get().strip(),
             "graduation_time": self.graduation_time.get().strip(),
             "grade": self.user_grade.get().strip(),
+            "current_location": self.user_current_location.get().strip(),
         }
         save_config(self.config)
 
@@ -3142,7 +3272,18 @@ class App:
         exe_path = os.path.join(os.path.dirname(BASE_DIR), "智能投递助手.exe")
         if not os.path.exists(build_script):
             return
-        if os.path.exists(exe_path) and os.path.getmtime(main_py) <= os.path.getmtime(exe_path):
+        source_files = [
+            main_py, build_script,
+            os.path.join(BASE_DIR, "ai_extractor.py"),
+            os.path.join(BASE_DIR, "excel_parser.py"),
+            os.path.join(BASE_DIR, "job_pool.py"),
+            os.path.join(BASE_DIR, "batch_sender.py"),
+            os.path.join(BASE_DIR, "batch_window.py"),
+            os.path.join(BASE_DIR, "job_classifier.py"),
+        ]
+        sources = [path for path in source_files if os.path.exists(path)]
+        newest_source = max(os.path.getmtime(path) for path in sources)
+        if os.path.exists(exe_path) and newest_source <= os.path.getmtime(exe_path):
             return
         self._log("代码已改动，正在更新 exe 文件（约30秒），请稍等...")
         subprocess.Popen(
